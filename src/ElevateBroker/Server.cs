@@ -1,0 +1,663 @@
+using System.IO.Pipes;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using System.Text;
+using System.Text.Json;
+using System.Threading.Channels;
+
+namespace ElevateBroker;
+
+sealed class Server
+{
+    readonly SecurityIdentifier _user;
+    readonly int _autoMinutes;
+    readonly bool _elevated;
+    readonly bool _dev;
+    readonly bool _testApproveAll;
+    readonly Audit _audit;
+    readonly Channel<Pending> _queue = Channel.CreateUnbounded<Pending>();
+    readonly CancellationTokenSource _quit = new();
+    readonly object _consoleLock = new();
+    int _nextId;
+    int _queued;
+    DateTime? _autoUntil;
+
+    Server(SecurityIdentifier user, int autoMinutes, bool elevated, bool dev, bool testApproveAll)
+    {
+        _user = user;
+        _autoMinutes = autoMinutes;
+        _elevated = elevated;
+        _dev = dev;
+        _testApproveAll = testApproveAll;
+        _audit = new Audit(Path.Combine(AppContext.BaseDirectory, "logs"));
+    }
+
+    public static async Task<int> MainAsync(string[] argv)
+    {
+        var a = ArgParser.Parse(argv, flags: ["--dev", "--test-approve-all"], valued: ["--user", "--auto-minutes"]);
+        bool dev = false, testApproveAll = false;
+#if DEBUG
+        dev = a.Has("--dev");
+        testApproveAll = a.Has("--test-approve-all");
+        if (testApproveAll && !dev)
+            throw new ArgException("--test-approve-all needs --dev");
+#else
+        if (a.Has("--dev") || a.Has("--test-approve-all"))
+            throw new ArgException("--dev and --test-approve-all exist only in Debug builds");
+#endif
+        if (Console.IsInputRedirected && !testApproveAll)
+        {
+            Console.Error.WriteLine("elevate-broker: 'serve' needs an interactive console to approve requests.");
+            return ExitCodes.Internal;
+        }
+        bool elevated = Native.IsElevated();
+        if (!elevated && !dev)
+        {
+            Console.Error.WriteLine("elevate-broker: 'serve' must run elevated. Use 'elevate-broker start'.");
+            return ExitCodes.Internal;
+        }
+
+        SecurityIdentifier user;
+        try
+        {
+            using var me = WindowsIdentity.GetCurrent();
+            user = a.Get("--user") is string sid ? new SecurityIdentifier(sid) : me.User!;
+        }
+        catch (ArgumentException)
+        {
+            throw new ArgException("--user must be a SID such as S-1-5-21-...");
+        }
+
+        var server = new Server(user, a.GetInt("--auto-minutes", 10, 1, 240), elevated, dev, testApproveAll);
+        return await server.RunAsync();
+    }
+
+    async Task<int> RunAsync()
+    {
+        Console.OutputEncoding = new UTF8Encoding(false);
+        SetTitle("waiting");
+
+        NamedPipeServerStream first;
+        try
+        {
+            // FirstPipeInstance: if anybody already owns this pipe name, refuse to start
+            // instead of sharing the name with them.
+            first = CreatePipe(firstInstance: true);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine($"elevate-broker: pipe {PipeNames.For(_user)} already exists ({e.Message}).");
+            Console.Error.WriteLine("Another broker is running, or some process is squatting on the pipe name.");
+            if (!Console.IsInputRedirected)
+            {
+                Console.Error.WriteLine("Press any key to close.");
+                Console.ReadKey(true);
+            }
+            return ExitCodes.Internal;
+        }
+
+        PrintBanner();
+        _audit.Write(new AuditEntry { Event = "broker-start", Note = $"user {_user.Value}, elevated {_elevated}, dev {_dev}" });
+        var accept = AcceptLoopAsync(first);
+        await UiLoopAsync();
+        _quit.Cancel();
+        try { await accept; } catch (OperationCanceledException) { }
+        _audit.Write(new AuditEntry { Event = "broker-stop" });
+        return 0;
+    }
+
+    NamedPipeServerStream CreatePipe(bool firstInstance)
+    {
+        var security = new PipeSecurity();
+        security.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.NetworkSid, null),
+            PipeAccessRights.FullControl, AccessControlType.Deny));
+        // ReadWrite does not include CreateNewInstance, so the (non-elevated) user can talk to
+        // the broker but cannot add pipe instances of their own under this name. The elevated
+        // broker creates further instances through the Administrators entry below; a --dev
+        // broker runs as the user and needs the right explicitly.
+        var userRights = PipeAccessRights.ReadWrite | PipeAccessRights.Synchronize;
+        if (!_elevated)
+            userRights |= PipeAccessRights.CreateNewInstance;
+        security.AddAccessRule(new PipeAccessRule(_user, userRights, AccessControlType.Allow));
+        security.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+            PipeAccessRights.FullControl, AccessControlType.Allow));
+        security.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+            PipeAccessRights.FullControl, AccessControlType.Allow));
+
+        var options = PipeOptions.Asynchronous | (firstInstance ? PipeOptions.FirstPipeInstance : PipeOptions.None);
+        return NamedPipeServerStreamAcl.Create(PipeNames.For(_user), PipeDirection.InOut,
+            NamedPipeServerStream.MaxAllowedServerInstances, PipeTransmissionMode.Byte, options, 0, 0, security);
+    }
+
+    async Task AcceptLoopAsync(NamedPipeServerStream pipe)
+    {
+        while (true)
+        {
+            try
+            {
+                await pipe.WaitForConnectionAsync(_quit.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                pipe.Dispose();
+                return;
+            }
+            var connected = pipe;
+            _ = Task.Run(() => HandleClientAsync(connected));
+            while (true)
+            {
+                try
+                {
+                    pipe = CreatePipe(firstInstance: false);
+                    break;
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                {
+                    Line(ConsoleColor.Red, $"Cannot create the next pipe instance: {e.Message}. Retrying.");
+                    await Task.Delay(2000, _quit.Token);
+                }
+            }
+        }
+    }
+
+    async Task HandleClientAsync(NamedPipeServerStream pipe)
+    {
+        await using var pipeScope = pipe;
+        var conn = new Connection(pipe);
+        try
+        {
+            var frame = await Frames.ReadAsync(pipe, _quit.Token);
+            if (frame is not Frame f)
+                return;
+
+            if (f.Type == FrameType.Ping)
+            {
+                var status = new BrokerStatus
+                {
+                    Version = Program.Version,
+                    Pid = Environment.ProcessId,
+                    Elevated = _elevated,
+                    Dev = _dev,
+                    User = _user.Value,
+                    AutoApproveUntil = AutoActive ? _autoUntil!.Value.ToString("HH:mm:ss") : null,
+                    Queued = Volatile.Read(ref _queued),
+                };
+                await conn.SendAsync(FrameType.Pong, JsonSerializer.SerializeToUtf8Bytes(status, JsonCtx.Default.BrokerStatus));
+                return;
+            }
+            if (f.Type != FrameType.Request)
+            {
+                await conn.ErrorAsync(ExitCodes.Internal, $"unexpected frame {f.Type}");
+                return;
+            }
+
+            var req = JsonSerializer.Deserialize(f.Payload, JsonCtx.Default.RunRequest);
+            if (req is null || string.IsNullOrWhiteSpace(req.Script) || string.IsNullOrWhiteSpace(req.Reason))
+            {
+                await conn.ErrorAsync(ExitCodes.Usage, "request needs a script and a reason");
+                return;
+            }
+            req.ApprovalTimeoutSec = Math.Clamp(req.ApprovalTimeoutSec, 10, 3600);
+
+            uint pid = Native.GetClientProcessId(pipe.SafePipeHandle);
+            var pending = new Pending(Interlocked.Increment(ref _nextId), req, Native.DescribeProcessChain(pid), conn);
+
+            // The client sends nothing more; a finished read means it went away.
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    var buf = new byte[256];
+                    while (await pipe.ReadAsync(buf) > 0) { }
+                }
+                catch (Exception) { }
+                pending.Gone.Cancel();
+            });
+
+            await conn.StatusAsync($"request #{pending.Id} is waiting for approval in the elevate-broker window");
+            Interlocked.Increment(ref _queued);
+            await _queue.Writer.WriteAsync(pending);
+            await pending.Done.Task;
+        }
+        catch (Exception e)
+        {
+            try { await conn.ErrorAsync(ExitCodes.Internal, e.Message); } catch (Exception) { }
+        }
+    }
+
+    bool AutoActive => _autoUntil is DateTime until && DateTime.Now < until;
+
+    static bool KeyAvailable => !Console.IsInputRedirected && Console.KeyAvailable;
+
+    async Task UiLoopAsync()
+    {
+        PrintIdle();
+        bool wasAuto = AutoActive;
+        while (true)
+        {
+            Pending? p;
+            while (!_queue.Reader.TryRead(out p))
+            {
+                if (KeyAvailable)
+                {
+                    var key = Console.ReadKey(true).Key;
+                    if (key == ConsoleKey.Q)
+                    {
+                        Line(ConsoleColor.Yellow, "Quitting.");
+                        return;
+                    }
+                    if (key == ConsoleKey.X && AutoActive)
+                        StopAuto();
+                }
+                if (wasAuto && !AutoActive)
+                {
+                    _autoUntil = null;
+                    Line(ConsoleColor.Yellow, "Auto-approve expired.");
+                    PrintIdle();
+                }
+                wasAuto = AutoActive;
+                await Task.Delay(100);
+            }
+
+            Interlocked.Decrement(ref _queued);
+            bool quit = await ProcessAsync(p);
+            if (quit)
+            {
+                while (_queue.Reader.TryRead(out var rest))
+                {
+                    await rest.Conn.ErrorAsync(ExitCodes.Denied, "broker was closed");
+                    rest.Done.TrySetResult();
+                }
+                return;
+            }
+            PrintIdle();
+            wasAuto = AutoActive;
+        }
+    }
+
+    enum Decision { Approve, ApproveAll, Auto, Deny, Expired, Gone, Quit }
+
+    async Task<bool> ProcessAsync(Pending p)
+    {
+        try
+        {
+            if (p.Gone.IsCancellationRequested)
+            {
+                Line(ConsoleColor.DarkGray, $"Request #{p.Id} skipped: the client disconnected while it was queued.");
+                Log(p, "skipped-client-gone");
+                return false;
+            }
+
+            PrintRequest(p);
+            Decision d = _testApproveAll || AutoActive ? Decision.Auto : await PromptAsync(p);
+            switch (d)
+            {
+                case Decision.Deny:
+                    Line(ConsoleColor.Red, $"#{p.Id} denied.");
+                    Log(p, "denied");
+                    await p.Conn.ErrorAsync(ExitCodes.Denied, "denied by the user");
+                    return false;
+                case Decision.Expired:
+                    Line(ConsoleColor.Red, $"#{p.Id} not approved within {p.Request.ApprovalTimeoutSec} s.");
+                    Log(p, "expired");
+                    await p.Conn.ErrorAsync(ExitCodes.Expired, "not approved in time");
+                    return false;
+                case Decision.Gone:
+                    Line(ConsoleColor.DarkGray, $"#{p.Id} withdrawn: the client disconnected.");
+                    Log(p, "client-gone");
+                    return false;
+                case Decision.Quit:
+                    Log(p, "denied", "broker quit");
+                    await p.Conn.ErrorAsync(ExitCodes.Denied, "denied; broker was closed");
+                    return true;
+            }
+
+            if (d == Decision.ApproveAll)
+            {
+                _autoUntil = DateTime.Now.AddMinutes(_autoMinutes);
+                Line(ConsoleColor.Yellow, $"Auto-approve ON until {_autoUntil:HH:mm:ss}. Press X to turn it off.");
+            }
+            else if (d == Decision.Auto)
+                Line(ConsoleColor.Yellow, _testApproveAll ? "Approved by --test-approve-all (DEBUG)." : $"Auto-approved (until {_autoUntil:HH:mm:ss}).");
+
+            Log(p, d == Decision.Approve ? "approved" : d == Decision.ApproveAll ? "approved-all" : "auto-approved");
+            await RunApprovedAsync(p);
+            return false;
+        }
+        finally
+        {
+            p.Done.TrySetResult();
+        }
+    }
+
+    async Task<Decision> PromptAsync(Pending p)
+    {
+        SetTitle($"REQUEST #{p.Id}");
+        lock (_consoleLock)
+        {
+            Console.Write('\a');
+            Write(ConsoleColor.Green, "[Y]");
+            Console.Write(" run   ");
+            Write(ConsoleColor.Red, "[N]");
+            Console.Write(" deny   ");
+            Write(ConsoleColor.Yellow, "[A]");
+            Console.Write($" run + auto-approve for {_autoMinutes} min   ");
+            Write(ConsoleColor.DarkGray, "[Q]");
+            Console.WriteLine(" deny + quit broker");
+        }
+
+        // Ignore anything typed before the request was on screen.
+        while (KeyAvailable)
+            Console.ReadKey(true);
+        var armed = DateTime.UtcNow.AddMilliseconds(700);
+        var deadline = DateTime.UtcNow.AddSeconds(p.Request.ApprovalTimeoutSec);
+        try
+        {
+            while (true)
+            {
+                if (p.Gone.IsCancellationRequested)
+                    return Decision.Gone;
+                if (DateTime.UtcNow > deadline)
+                    return Decision.Expired;
+                if (KeyAvailable)
+                {
+                    var key = Console.ReadKey(true).Key;
+                    if (DateTime.UtcNow >= armed)
+                    {
+                        switch (key)
+                        {
+                            case ConsoleKey.Y: return Decision.Approve;
+                            case ConsoleKey.N: return Decision.Deny;
+                            case ConsoleKey.A: return Decision.ApproveAll;
+                            case ConsoleKey.Q: return Decision.Quit;
+                        }
+                    }
+                }
+                await Task.Delay(50);
+            }
+        }
+        finally
+        {
+            SetTitle("waiting");
+        }
+    }
+
+    async Task RunApprovedAsync(Pending p)
+    {
+        SetTitle($"RUNNING #{p.Id}");
+        await p.Conn.StatusAsync($"request #{p.Id} approved, running elevated");
+        Line(ConsoleColor.DarkGray, "── output ── (K = kill, X = auto-approve off)");
+
+        var stdoutDecoder = new UTF8Encoding(false).GetDecoder();
+        var stderrDecoder = new UTF8Encoding(false).GetDecoder();
+        using var kill = CancellationTokenSource.CreateLinkedTokenSource(p.Gone.Token);
+
+        var run = Runner.RunAsync(p.Request.Script, p.Request.Cwd,
+            async (buf, n) =>
+            {
+                Echo(stdoutDecoder, buf, n, error: false);
+                await p.Conn.TrySendAsync(FrameType.Stdout, buf.AsMemory(0, n));
+            },
+            async (buf, n) =>
+            {
+                Echo(stderrDecoder, buf, n, error: true);
+                await p.Conn.TrySendAsync(FrameType.Stderr, buf.AsMemory(0, n));
+            },
+            kill.Token);
+
+        while (!run.IsCompleted)
+        {
+            if (KeyAvailable)
+            {
+                var key = Console.ReadKey(true).Key;
+                if (key == ConsoleKey.K && !kill.IsCancellationRequested)
+                {
+                    Line(ConsoleColor.Red, "Killing the process tree.");
+                    kill.Cancel();
+                }
+                else if (key == ConsoleKey.X && AutoActive)
+                    StopAuto();
+            }
+            await Task.WhenAny(run, Task.Delay(100));
+        }
+
+        Runner.Result r;
+        try
+        {
+            r = await run;
+        }
+        catch (Exception e)
+        {
+            Line(ConsoleColor.Red, $"#{p.Id} could not run: {e.Message}");
+            Log(p, "run-failed", e.Message);
+            await p.Conn.ErrorAsync(ExitCodes.Internal, $"could not run: {e.Message}");
+            return;
+        }
+
+        lock (_consoleLock)
+            Console.WriteLine();
+        string how = r.Killed ? (p.Gone.IsCancellationRequested ? "killed (client disconnected)" : "killed") : "finished";
+        Line(r.ExitCode == 0 && !r.Killed ? ConsoleColor.Green : ConsoleColor.Red,
+            $"#{p.Id} {how}, exit code {r.ExitCode}, {r.Duration.TotalSeconds:0.0} s");
+        _audit.Write(new AuditEntry
+        {
+            Id = p.Id,
+            Event = r.Killed ? "killed" : "finished",
+            ExitCode = r.ExitCode,
+            DurationMs = (long)r.Duration.TotalMilliseconds,
+        });
+        await p.Conn.TrySendAsync(FrameType.Exit, Frames.ExitPayload(r.ExitCode));
+    }
+
+    void StopAuto()
+    {
+        _autoUntil = null;
+        Line(ConsoleColor.Yellow, "Auto-approve OFF.");
+    }
+
+    void Log(Pending p, string ev, string? note = null) => _audit.Write(new AuditEntry
+    {
+        Id = p.Id,
+        Event = ev,
+        Client = p.ClientChain,
+        Cwd = p.Request.Cwd,
+        Reason = p.Request.Reason,
+        Source = p.Request.Source,
+        Script = p.Request.Script,
+        Note = note,
+    });
+
+    // ───────────── console output ─────────────
+
+    void PrintBanner()
+    {
+        lock (_consoleLock)
+        {
+            Write(ConsoleColor.Cyan, $"elevate-broker {Program.Version}");
+            Console.WriteLine($"   pid {Environment.ProcessId}   user {_user.Value}");
+            if (!_elevated)
+                Line(ConsoleColor.Red, "NOT ELEVATED (--dev): commands run with normal rights.");
+            if (_testApproveAll)
+                Line(ConsoleColor.Red, "DEBUG --test-approve-all: every request is approved without asking.");
+            Console.WriteLine($"PowerShell: {Runner.PowerShellPath}");
+            var dropped = Runner.DroppedPathEntries();
+            if (dropped.Count > 0)
+                Line(ConsoleColor.Yellow, $"PATH:       {dropped.Count} machine PATH entries inside the user profile are left out (user-writable).");
+            Console.WriteLine($"Audit log:  {_audit.Path}");
+            Console.WriteLine();
+        }
+    }
+
+    void PrintIdle()
+    {
+        var auto = AutoActive ? $"   AUTO-APPROVE until {_autoUntil:HH:mm:ss} (X = off)" : "";
+        Line(ConsoleColor.DarkGray, $"Waiting for requests.  Q = quit{auto}");
+    }
+
+    void PrintRequest(Pending p)
+    {
+        var r = p.Request;
+        lock (_consoleLock)
+        {
+            Console.WriteLine();
+            Write(ConsoleColor.Cyan, new string('═', 72));
+            Console.WriteLine();
+            Write(ConsoleColor.Cyan, $" Request #{p.Id}");
+            Console.WriteLine($"   {DateTime.Now:HH:mm:ss}   approval timeout {r.ApprovalTimeoutSec} s");
+            Field("From", p.ClientChain);
+            Field("Dir", r.Cwd);
+            Field("Reason", r.Reason);
+            Field("Source", r.Source);
+            Write(ConsoleColor.DarkGray, new string('─', 72));
+            Console.WriteLine();
+
+            var lines = r.Script.Replace("\r\n", "\n").Split('\n');
+            int width = lines.Length.ToString().Length;
+            for (int i = 0; i < lines.Length; i++)
+            {
+                Write(ConsoleColor.DarkGray, $" {(i + 1).ToString().PadLeft(width)} │ ");
+                WriteVisible(lines[i]);
+                Console.WriteLine();
+            }
+            Write(ConsoleColor.DarkGray, new string('─', 72));
+            Console.WriteLine();
+        }
+    }
+
+    static void Field(string name, string value)
+    {
+        Write(ConsoleColor.DarkGray, $" {name,-7} ");
+        WriteVisible(value);
+        Console.WriteLine();
+    }
+
+    /// <summary>
+    /// Writes text so that nothing in it can hide or rewrite what is on screen: control
+    /// characters (ESC sequences, lone CR, backspace) and invisible or direction-changing
+    /// Unicode characters are shown as visible markers instead.
+    /// </summary>
+    static void WriteVisible(string text)
+    {
+        var sb = new StringBuilder();
+        foreach (var c in text)
+        {
+            string? marker = c switch
+            {
+                '\t' => null,
+                _ when char.IsControl(c) => $"<{(int)c:X2}>",
+                _ when IsInvisible(c) => $"<U+{(int)c:X4}>",
+                _ => null,
+            };
+            if (marker is null)
+            {
+                sb.Append(c);
+                continue;
+            }
+            Console.Write(sb.ToString());
+            sb.Clear();
+            Write(ConsoleColor.Magenta, marker);
+        }
+        Console.Write(sb.ToString());
+    }
+
+    static bool IsInvisible(char c) =>
+        c is >= '​' and <= '‏'
+        or >= '‪' and <= '‮'
+        or >= '⁠' and <= '⁩'
+        or '­' or '؜' or '᠎' or '﻿';
+
+    void Echo(Decoder decoder, byte[] buf, int n, bool error)
+    {
+        var chars = new char[decoder.GetCharCount(buf, 0, n)];
+        decoder.GetChars(buf, 0, n, chars, 0);
+        var sb = new StringBuilder(chars.Length);
+        foreach (var c in chars)
+            sb.Append(c is '\n' or '\r' or '\t' || !char.IsControl(c) ? c : '·');
+        lock (_consoleLock)
+        {
+            if (error)
+                Write(ConsoleColor.Red, sb.ToString());
+            else
+                Console.Write(sb.ToString());
+        }
+    }
+
+    void Line(ConsoleColor color, string text)
+    {
+        lock (_consoleLock)
+        {
+            Write(color, text);
+            Console.WriteLine();
+        }
+    }
+
+    static void Write(ConsoleColor color, string text)
+    {
+        var old = Console.ForegroundColor;
+        Console.ForegroundColor = color;
+        Console.Write(text);
+        Console.ForegroundColor = old;
+    }
+
+    void SetTitle(string state)
+    {
+        try { Console.Title = $"elevate-broker - {state}{(_dev ? " (DEV)" : "")}"; } catch (IOException) { }
+    }
+
+    sealed class Pending(int id, RunRequest request, string clientChain, Connection conn)
+    {
+        public int Id { get; } = id;
+        public RunRequest Request { get; } = request;
+        public string ClientChain { get; } = clientChain;
+        public Connection Conn { get; } = conn;
+        public CancellationTokenSource Gone { get; } = new();
+        public TaskCompletionSource Done { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+}
+
+/// <summary>Serialises writes of one client connection.</summary>
+sealed class Connection(Stream stream)
+{
+    readonly SemaphoreSlim _lock = new(1, 1);
+
+    public async Task SendAsync(FrameType type, ReadOnlyMemory<byte> payload)
+    {
+        await _lock.WaitAsync();
+        try { await Frames.WriteAsync(stream, type, payload); }
+        finally { _lock.Release(); }
+    }
+
+    /// <summary>Like SendAsync, but a client that already went away is not an error.</summary>
+    public async Task TrySendAsync(FrameType type, ReadOnlyMemory<byte> payload)
+    {
+        try { await SendAsync(type, payload); }
+        catch (Exception e) when (e is IOException or ObjectDisposedException) { }
+    }
+
+    public Task StatusAsync(string text) => TrySendAsync(FrameType.Status, Encoding.UTF8.GetBytes(text));
+
+    public Task ErrorAsync(int code, string message) => TrySendAsync(FrameType.Error, Frames.ErrorPayload(code, message));
+}
+
+sealed class Audit
+{
+    readonly object _lock = new();
+    public string Path { get; }
+
+    public Audit(string dir)
+    {
+        Path = System.IO.Path.Combine(dir, "audit.jsonl");
+        try { Directory.CreateDirectory(dir); } catch (Exception) { }
+    }
+
+    public void Write(AuditEntry e)
+    {
+        e.Time = DateTimeOffset.Now.ToString("yyyy-MM-ddTHH:mm:ss.fffzzz");
+        var line = JsonSerializer.Serialize(e, JsonCtx.Readable.AuditEntry) + "\n";
+        lock (_lock)
+        {
+            try { File.AppendAllText(Path, line, new UTF8Encoding(false)); }
+            catch (Exception ex) { Console.Error.WriteLine($"audit log write failed: {ex.Message}"); }
+        }
+    }
+}
