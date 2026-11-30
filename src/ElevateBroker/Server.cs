@@ -319,7 +319,9 @@ sealed class Server
                     return true;
             }
 
-            if (d == Decision.ApproveAll)
+            if (d == Decision.Approve)
+                Line(ConsoleColor.Green, $"#{p.Id} approved.");
+            else if (d == Decision.ApproveAll)
             {
                 _autoUntil = DateTime.Now.AddMinutes(_autoMinutes);
                 Line(ConsoleColor.Yellow, $"Auto-approve ON until {_autoUntil:HH:mm:ss}. Press X to turn it off.");
@@ -375,15 +377,22 @@ sealed class Server
                     return Decision.Expired;
                 if (KeyAvailable)
                 {
-                    var key = Console.ReadKey(true).Key;
-                    if (DateTime.UtcNow >= armed)
+                    var info = Console.ReadKey(true);
+                    if (DateTime.UtcNow < armed)
                     {
-                        switch (key)
+                        Line(ConsoleColor.DarkYellow, $"Key {KeyName(info)} ignored: pressed right as the request appeared. Press it again.");
+                    }
+                    else
+                    {
+                        switch (info.Key)
                         {
                             case ConsoleKey.Y: return Decision.Approve;
                             case ConsoleKey.N: return Decision.Deny;
                             case ConsoleKey.A: return Decision.ApproveAll;
                             case ConsoleKey.Q: return Decision.Quit;
+                            default:
+                                Line(ConsoleColor.DarkYellow, $"Key {KeyName(info)} does nothing. Y = run, N = deny, A = run + auto-approve, Q = deny + quit.");
+                                break;
                         }
                     }
                 }
@@ -397,6 +406,9 @@ sealed class Server
             SetTitle("waiting");
         }
     }
+
+    static string KeyName(ConsoleKeyInfo info) =>
+        !char.IsControl(info.KeyChar) && info.KeyChar != '\0' ? $"'{info.KeyChar}'" : info.Key.ToString();
 
     async Task RunApprovedAsync(Pending p)
     {
@@ -425,14 +437,16 @@ sealed class Server
         {
             if (KeyAvailable)
             {
-                var key = Console.ReadKey(true).Key;
-                if (key == ConsoleKey.K && !kill.IsCancellationRequested)
+                var info = Console.ReadKey(true);
+                if (info.Key == ConsoleKey.K && !kill.IsCancellationRequested)
                 {
                     Line(ConsoleColor.Red, "Killing the process tree.");
                     kill.Cancel();
                 }
-                else if (key == ConsoleKey.X && AutoActive)
+                else if (info.Key == ConsoleKey.X && AutoActive)
                     StopAuto();
+                else if (info.Key is not (ConsoleKey.K or ConsoleKey.X))
+                    Line(ConsoleColor.DarkYellow, $"Key {KeyName(info)} does nothing while a script runs. K = kill{(AutoActive ? ", X = auto-approve off" : "")}.");
             }
             await Task.WhenAny(run, Task.Delay(100));
         }
