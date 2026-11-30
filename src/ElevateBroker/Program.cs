@@ -47,15 +47,16 @@ static class Program
             elevate-broker {Version} - run elevated PowerShell only after a human approves it
 
             Usage:
-              elevate-broker start [--auto-minutes N]
-                  Start the broker window elevated (one UAC prompt).
+              elevate-broker start [--auto-minutes N] [--notify-after S]
+                  Start the broker window elevated (one UAC prompt). A Windows notification
+                  appears when a request waits S seconds for approval (default 5, 0 = never).
               elevate-broker status
                   Show whether the broker is running.
               elevate-broker run --reason <text> (--command <script> | --file <path> | --stdin)
                                  [--cwd <dir>] [--timeout <seconds>]
                   Ask the broker to run a PowerShell script elevated. Output and exit code
                   are passed through. The script runs only after it is approved in the window.
-              elevate-broker serve [--user <SID>] [--auto-minutes N]
+              elevate-broker serve [--user <SID>] [--auto-minutes N] [--notify-after S]
                   The broker itself (must run elevated; 'start' launches it).
 
             Exit codes of 'run': the script's own exit code, or

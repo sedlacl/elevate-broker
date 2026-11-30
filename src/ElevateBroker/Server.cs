@@ -11,6 +11,7 @@ sealed class Server
 {
     readonly SecurityIdentifier _user;
     readonly int _autoMinutes;
+    readonly int _notifyAfter;
     readonly bool _elevated;
     readonly bool _dev;
     readonly bool _testApproveAll;
@@ -21,11 +22,13 @@ sealed class Server
     int _nextId;
     int _queued;
     DateTime? _autoUntil;
+    Notifier? _notifier;
 
-    Server(SecurityIdentifier user, int autoMinutes, bool elevated, bool dev, bool testApproveAll)
+    Server(SecurityIdentifier user, int autoMinutes, int notifyAfter, bool elevated, bool dev, bool testApproveAll)
     {
         _user = user;
         _autoMinutes = autoMinutes;
+        _notifyAfter = notifyAfter;
         _elevated = elevated;
         _dev = dev;
         _testApproveAll = testApproveAll;
@@ -34,7 +37,7 @@ sealed class Server
 
     public static async Task<int> MainAsync(string[] argv)
     {
-        var a = ArgParser.Parse(argv, flags: ["--dev", "--test-approve-all"], valued: ["--user", "--auto-minutes"]);
+        var a = ArgParser.Parse(argv, flags: ["--dev", "--test-approve-all"], valued: ["--user", "--auto-minutes", "--notify-after"]);
         bool dev = false, testApproveAll = false;
 #if DEBUG
         dev = a.Has("--dev");
@@ -68,7 +71,8 @@ sealed class Server
             throw new ArgException("--user must be a SID such as S-1-5-21-...");
         }
 
-        var server = new Server(user, a.GetInt("--auto-minutes", 10, 1, 240), elevated, dev, testApproveAll);
+        var server = new Server(user, a.GetInt("--auto-minutes", 10, 1, 240), a.GetInt("--notify-after", 5, 0, 3600),
+            elevated, dev, testApproveAll);
         return await server.RunAsync();
     }
 
@@ -96,6 +100,8 @@ sealed class Server
             return ExitCodes.Internal;
         }
 
+        if (_notifyAfter > 0 && !_testApproveAll)
+            _notifier = new Notifier();
         PrintBanner();
         _audit.Write(new AuditEntry { Event = "broker-start", Note = $"user {_user.Value}, elevated {_elevated}, dev {_dev}" });
         var accept = AcceptLoopAsync(first);
@@ -103,6 +109,7 @@ sealed class Server
         _quit.Cancel();
         try { await accept; } catch (OperationCanceledException) { }
         _audit.Write(new AuditEntry { Event = "broker-stop" });
+        _notifier?.Dispose();
         return 0;
     }
 
@@ -351,10 +358,17 @@ sealed class Server
             Console.ReadKey(true);
         var armed = DateTime.UtcNow.AddMilliseconds(700);
         var deadline = DateTime.UtcNow.AddSeconds(p.Request.ApprovalTimeoutSec);
+        var notifyAt = DateTime.UtcNow.AddSeconds(_notifyAfter);
+        bool notified = false;
         try
         {
             while (true)
             {
+                if (!notified && _notifier is not null && DateTime.UtcNow >= notifyAt)
+                {
+                    _notifier.Show($"elevate-broker: request #{p.Id} needs approval", Visible(p.Request.Reason, keepLineBreaks: false));
+                    notified = true;
+                }
                 if (p.Gone.IsCancellationRequested)
                     return Decision.Gone;
                 if (DateTime.UtcNow > deadline)
@@ -378,6 +392,8 @@ sealed class Server
         }
         finally
         {
+            if (notified)
+                _notifier?.Clear();
             SetTitle("waiting");
         }
     }
@@ -484,12 +500,16 @@ sealed class Server
             if (dropped.Count > 0)
                 Line(ConsoleColor.Yellow, $"PATH:       {dropped.Count} machine PATH entries inside the user profile are left out (user-writable).");
             Console.WriteLine($"Audit log:  {_audit.Path}");
+            Console.WriteLine(_notifier is { Available: true }
+                ? $"Notify:     Windows notification when a request waits {_notifyAfter} s"
+                : "Notify:     off");
             Console.WriteLine();
         }
     }
 
     void PrintIdle()
     {
+        SetTitle("waiting");
         var auto = AutoActive ? $"   AUTO-APPROVE until {_autoUntil:HH:mm:ss} (X = off)" : "";
         Line(ConsoleColor.DarkGray, $"Waiting for requests.  Q = quit{auto}");
     }
@@ -560,25 +580,41 @@ sealed class Server
         Console.Write(sb.ToString());
     }
 
-    static bool IsInvisible(char c) =>
-        c is >= '​' and <= '‏'
-        or >= '‪' and <= '‮'
-        or >= '⁠' and <= '⁩'
-        or '­' or '؜' or '᠎' or '﻿';
+    static bool IsInvisible(char c) => (int)c is
+        (>= 0x200B and <= 0x200F)   // zero-width spaces/joiners, LRM, RLM
+        or (>= 0x202A and <= 0x202E) // bidi embeddings and overrides
+        or (>= 0x2060 and <= 0x2069) // word joiner, invisible operators, bidi isolates
+        or 0x00AD or 0x061C or 0x180E or 0xFEFF;
+
+    /// <summary>Plain-text variant of <see cref="WriteVisible"/> for output and notifications.</summary>
+    static string Visible(string text, bool keepLineBreaks)
+    {
+        var sb = new StringBuilder(text.Length);
+        foreach (var c in text)
+        {
+            if (c == (char)9 || (keepLineBreaks && c is (char)10 or (char)13))
+                sb.Append(c);
+            else if (char.IsControl(c))
+                sb.Append($"<{(int)c:X2}>");
+            else if (IsInvisible(c))
+                sb.Append($"<U+{(int)c:X4}>");
+            else
+                sb.Append(c);
+        }
+        return sb.ToString();
+    }
 
     void Echo(Decoder decoder, byte[] buf, int n, bool error)
     {
         var chars = new char[decoder.GetCharCount(buf, 0, n)];
         decoder.GetChars(buf, 0, n, chars, 0);
-        var sb = new StringBuilder(chars.Length);
-        foreach (var c in chars)
-            sb.Append(c is '\n' or '\r' or '\t' || !char.IsControl(c) ? c : '·');
+        var text = Visible(new string(chars), keepLineBreaks: true);
         lock (_consoleLock)
         {
             if (error)
-                Write(ConsoleColor.Red, sb.ToString());
+                Write(ConsoleColor.Red, text);
             else
-                Console.Write(sb.ToString());
+                Console.Write(text);
         }
     }
 

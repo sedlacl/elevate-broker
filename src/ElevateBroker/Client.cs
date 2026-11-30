@@ -178,8 +178,9 @@ static class Client
 
     public static async Task<int> StartAsync(string[] argv)
     {
-        var a = ArgParser.Parse(argv, flags: [], valued: ["--auto-minutes"]);
+        var a = ArgParser.Parse(argv, flags: [], valued: ["--auto-minutes", "--notify-after"]);
         int autoMinutes = a.GetInt("--auto-minutes", 10, 1, 240);
+        int notifyAfter = a.GetInt("--notify-after", 5, 0, 3600);
 
         if (await PingAsync(500) is BrokerStatus running)
         {
@@ -192,7 +193,7 @@ static class Client
         {
             UseShellExecute = true,
             Verb = "runas",
-            Arguments = $"serve --user {me.User!.Value} --auto-minutes {autoMinutes}",
+            Arguments = $"serve --user {me.User!.Value} --auto-minutes {autoMinutes} --notify-after {notifyAfter}",
         };
         try
         {

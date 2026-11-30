@@ -23,6 +23,8 @@ elevate-broker turns that around:
   | `K` | kill the running script (whole process tree) |
   | `Q` | quit the broker (pending requests are denied) |
 
+- If a request waits more than a few seconds (`--notify-after`, default 5, `0` = never), a
+  Windows notification pops up; clicking it brings the broker window to the front.
 - Output and exit code stream back to the agent, so a call looks like an ordinary command.
 - Every request, decision and result goes to an audit log.
 
@@ -107,7 +109,8 @@ user denied the request: do not retry it unchanged.
   PowerShell on stdin, where it runs as one script block — no temp file that could be swapped
   between approval and execution. Control characters, ANSI escape sequences and invisible or
   bidirectional Unicode characters in the script, reason and directory are shown as visible
-  markers (`<1B>`, `<U+202E>`), so text cannot hide or rewrite what is on screen.
+  markers (`<1B>`, `<U+202E>`), so text cannot hide or rewrite what is on screen. The same
+  applies to the script's output echoed in the window and to the notification text.
 - **Nothing user-writable steers the elevated process.**
   - The broker is a Native AOT exe: no .NET runtime that `DOTNET_*` / `CORECLR_*` variables or
     startup hooks could inject into.
