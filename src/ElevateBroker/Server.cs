@@ -247,7 +247,7 @@ sealed class Server
             {
                 if (KeyAvailable)
                 {
-                    var key = Console.ReadKey(true).Key;
+                    var key = KeyOf(Console.ReadKey(true));
                     if (key == ConsoleKey.Q)
                     {
                         Line(ConsoleColor.Yellow, "Quitting.");
@@ -384,7 +384,7 @@ sealed class Server
                     }
                     else
                     {
-                        switch (info.Key)
+                        switch (KeyOf(info))
                         {
                             case ConsoleKey.Y: return Decision.Approve;
                             case ConsoleKey.N: return Decision.Deny;
@@ -405,6 +405,15 @@ sealed class Server
                 _notifier?.Clear();
             SetTitle("waiting");
         }
+    }
+
+    // Remote Desktop clients (e.g. Windows App on iPad) send typed characters as Unicode
+    // packets: Key is ConsoleKey.Packet and only KeyChar holds the letter. Prefer the
+    // character so Y/N/A/Q/K/X work there and follow the keyboard layout.
+    static ConsoleKey KeyOf(ConsoleKeyInfo info)
+    {
+        char c = char.ToUpperInvariant(info.KeyChar);
+        return c is >= 'A' and <= 'Z' ? ConsoleKey.A + (c - 'A') : info.Key;
     }
 
     static string KeyName(ConsoleKeyInfo info) =>
@@ -438,14 +447,15 @@ sealed class Server
             if (KeyAvailable)
             {
                 var info = Console.ReadKey(true);
-                if (info.Key == ConsoleKey.K && !kill.IsCancellationRequested)
+                var key = KeyOf(info);
+                if (key == ConsoleKey.K && !kill.IsCancellationRequested)
                 {
                     Line(ConsoleColor.Red, "Killing the process tree.");
                     kill.Cancel();
                 }
-                else if (info.Key == ConsoleKey.X && AutoActive)
+                else if (key == ConsoleKey.X && AutoActive)
                     StopAuto();
-                else if (info.Key is not (ConsoleKey.K or ConsoleKey.X))
+                else if (key is not (ConsoleKey.K or ConsoleKey.X))
                     Line(ConsoleColor.DarkYellow, $"Key {KeyName(info)} does nothing while a script runs. K = kill{(AutoActive ? ", X = auto-approve off" : "")}.");
             }
             await Task.WhenAny(run, Task.Delay(100));
