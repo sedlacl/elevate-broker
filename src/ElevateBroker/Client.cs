@@ -1,34 +1,16 @@
 using System.ComponentModel;
 using System.Diagnostics;
-using System.IO.Pipes;
-using System.Security.Principal;
+using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace ElevateBroker;
 
-static class Client
+static partial class Client
 {
-    static string PipeName()
-    {
-        using var me = WindowsIdentity.GetCurrent();
-        return PipeNames.For(me.User!);
-    }
-
-    static async Task<NamedPipeClientStream?> ConnectAsync(int timeoutMs)
-    {
-        var pipe = new NamedPipeClientStream(".", PipeName(), PipeDirection.InOut, PipeOptions.Asynchronous);
-        try
-        {
-            await pipe.ConnectAsync(timeoutMs);
-            return pipe;
-        }
-        catch (TimeoutException)
-        {
-            await pipe.DisposeAsync();
-            return null;
-        }
-    }
+    static Task<Stream?> ConnectAsync(int timeoutMs) => Transport.ConnectAsync(timeoutMs);
 
     public static async Task<int> RunAsync(string[] argv)
     {
@@ -75,14 +57,14 @@ static class Client
             ApprovalTimeoutSec = a.GetInt("--timeout", 300, 10, 3600),
         };
 
-        NamedPipeClientStream? pipe;
+        Stream? pipe;
         try
         {
             pipe = await ConnectAsync(2000);
         }
         catch (UnauthorizedAccessException)
         {
-            Console.Error.WriteLine("[elevate-broker] access to the broker pipe was denied.");
+            Console.Error.WriteLine($"[elevate-broker] access to the broker {(OperatingSystem.IsWindows() ? "pipe" : "socket")} was denied.");
             return ExitCodes.Internal;
         }
         if (pipe is null)
@@ -173,14 +155,21 @@ static class Client
         }
         Console.WriteLine($"running: pid {s.Pid}, version {s.Version}, elevated {(s.Elevated ? "yes" : "NO")}{(s.Dev ? ", DEV build" : "")}");
         Console.WriteLine($"queued: {s.Queued}, auto-approve: {(s.AutoApproveUntil is null ? "off" : "until " + s.AutoApproveUntil)}");
+        if (s.Screen is not null)
+            Console.WriteLine($"screen: {s.Screen} (as root; attach with: elevate-broker attach)");
         return 0;
     }
 
     public static async Task<int> StartAsync(string[] argv)
     {
-        var a = ArgParser.Parse(argv, flags: [], valued: ["--auto-minutes", "--notify-after"]);
+        var a = ArgParser.Parse(argv, flags: ["--screen", "--detached"], valued: ["--auto-minutes", "--notify-after"]);
         int autoMinutes = a.GetInt("--auto-minutes", 10, 1, 240);
         int notifyAfter = a.GetInt("--notify-after", 5, 0, 3600);
+
+        if (!OperatingSystem.IsWindows())
+            return await StartUnixAsync(a.Has("--screen"), a.Has("--detached"), autoMinutes, notifyAfter);
+        if (a.Has("--screen") || a.Has("--detached"))
+            throw new ArgException("--screen and --detached exist on Linux only");
 
         if (await PingAsync(500) is BrokerStatus running)
         {
@@ -188,12 +177,11 @@ static class Client
             return 0;
         }
 
-        using var me = WindowsIdentity.GetCurrent();
         var psi = new ProcessStartInfo(Environment.ProcessPath!)
         {
             UseShellExecute = true,
             Verb = "runas",
-            Arguments = $"serve --user {me.User!.Value} --auto-minutes {autoMinutes} --notify-after {notifyAfter}",
+            Arguments = $"serve --user {Transport.CurrentUser()} --auto-minutes {autoMinutes} --notify-after {notifyAfter}",
         };
         try
         {
@@ -218,5 +206,127 @@ static class Client
         }
         Console.Error.WriteLine("The broker did not come up within 90 s.");
         return ExitCodes.NotRunning;
+    }
+
+    // ───────────── Linux: sudo in this terminal, or in a root-owned screen session ─────────────
+
+    // Absolute paths: the user's PATH (and so a planted "sudo" in ~/.local/bin) is not consulted.
+    const string Sudo = "/usr/bin/sudo";
+    const string Screen = "/usr/bin/screen";
+    const string ScreenName = "elevate-broker";
+
+    [UnsupportedOSPlatform("windows")]
+    static async Task<int> StartUnixAsync(bool screen, bool detached, int autoMinutes, int notifyAfter)
+    {
+        if (detached && !screen)
+            throw new ArgException("--detached needs --screen");
+
+        if (await PingAsync(500) is BrokerStatus running)
+        {
+            if (screen && !detached && running.Screen is not null)
+                return AttachScreen(running.Screen);
+            Console.WriteLine($"already running (pid {running.Pid}"
+                + (running.Screen is string sty ? $", screen {sty}; attach with: elevate-broker attach)" : ", in a terminal of its own)"));
+            return 0;
+        }
+
+        var exe = Environment.ProcessPath!;
+        var uid = UnixNative.RealUid();
+        if (UnixNative.UnsafeExecutableReason(exe, uid) is string why)
+        {
+            Console.Error.WriteLine($"elevate-broker: will not run this copy as root: {why}.");
+            Console.Error.WriteLine("Install it with install.sh (into /usr/local/bin, owned by root).");
+            return ExitCodes.Internal;
+        }
+        if (!detached && Console.IsInputRedirected)
+        {
+            Console.Error.WriteLine("elevate-broker: 'start' needs a terminal to show requests in. Over ssh use: ssh -t <host> elevate-broker start");
+            return ExitCodes.Usage;
+        }
+
+        List<string> serve = [exe, "serve", "--user", uid.ToString(),
+            "--auto-minutes", autoMinutes.ToString(), "--notify-after", notifyAfter.ToString()];
+        if (!screen)
+            return RunForeground(Sudo, serve);
+
+        // screen runs as root, so its socket is in root's socket folder and only root can
+        // attach to it or send it keys (screen -X stuff). A screen of the user's own would
+        // let any process of the user type "y" into the broker. "-c /dev/null": no .screenrc;
+        // -U: UTF-8, or the frame lines and arrows come out garbled.
+        List<string> args = [Screen, "-U", "-c", "/dev/null", "-S", ScreenName];
+        if (detached)
+            args.AddRange(["-d", "-m"]);
+        args.AddRange(serve);
+        int rc = RunForeground(Sudo, args);
+        if (rc != 0 || !detached)
+            return rc;
+
+        for (int i = 0; i < 20; i++)
+        {
+            if (await PingAsync(500) is BrokerStatus s)
+            {
+                Console.WriteLine($"running in screen {s.Screen} (pid {s.Pid}); attach with: elevate-broker attach");
+                return 0;
+            }
+            await Task.Delay(500);
+        }
+        Console.Error.WriteLine("The broker did not come up within 10 s.");
+        return ExitCodes.NotRunning;
+    }
+
+    public static async Task<int> AttachAsync(string[] argv)
+    {
+        ArgParser.Parse(argv, flags: [], valued: []);
+        if (OperatingSystem.IsWindows())
+            throw new ArgException("'attach' exists on Linux only; on Windows the broker has a window of its own");
+        var s = await PingAsync(1000);
+        if (s is null)
+        {
+            Console.Error.WriteLine("elevate-broker: the broker is not running.");
+            return ExitCodes.NotRunning;
+        }
+        if (s.Screen is null)
+        {
+            Console.Error.WriteLine($"elevate-broker: the broker (pid {s.Pid}) runs in a terminal of its own, not in screen.");
+            return ExitCodes.Internal;
+        }
+        return AttachScreen(s.Screen);
+    }
+
+    [GeneratedRegex(@"^[0-9]+\.[A-Za-z0-9._-]+$")]
+    private static partial Regex ScreenSessionName();
+
+    [UnsupportedOSPlatform("windows")]
+    static int AttachScreen(string session)
+    {
+        if (!ScreenSessionName().IsMatch(session))
+        {
+            Console.Error.WriteLine($"elevate-broker: unexpected screen session name {session}");
+            return ExitCodes.Internal;
+        }
+        // -d -r: take the session over from wherever it is attached now.
+        return RunForeground(Sudo, [Screen, "-U", "-c", "/dev/null", "-d", "-r", session]);
+    }
+
+    /// <summary>Runs a program in this terminal and waits for it; Ctrl+C goes to it, not to us.</summary>
+    [UnsupportedOSPlatform("windows")]
+    static int RunForeground(string file, IEnumerable<string> args)
+    {
+        var psi = new ProcessStartInfo(file) { UseShellExecute = false };
+        foreach (var arg in args)
+            psi.ArgumentList.Add(arg);
+        using var ignoreInt = PosixSignalRegistration.Create(PosixSignal.SIGINT, c => c.Cancel = true);
+        using var ignoreQuit = PosixSignalRegistration.Create(PosixSignal.SIGQUIT, c => c.Cancel = true);
+        try
+        {
+            using var p = Process.Start(psi)!;
+            p.WaitForExit();
+            return p.ExitCode;
+        }
+        catch (Win32Exception e)
+        {
+            Console.Error.WriteLine($"elevate-broker: cannot run {file}: {e.Message}");
+            return ExitCodes.Internal;
+        }
     }
 }

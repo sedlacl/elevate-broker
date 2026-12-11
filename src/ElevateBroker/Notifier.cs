@@ -1,14 +1,38 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
 
 namespace ElevateBroker;
+
+/// <summary>Tells the user that a request waits for approval.</summary>
+interface IRequestNotifier : IDisposable
+{
+    bool Available { get; }
+    string Description { get; }
+    void Show(string title, string text);
+    void Clear();
+}
+
+/// <summary>
+/// Linux and other terminals: ring the bell again. A terminal emulator turns that into a
+/// sound, a flashing taskbar button or a tab marker; screen shows "Bell in window".
+/// </summary>
+sealed class BellNotifier : IRequestNotifier
+{
+    public bool Available => true;
+    public string Description => "terminal bell";
+    public void Show(string title, string text) => Console.Write('\a');
+    public void Clear() { }
+    public void Dispose() { }
+}
 
 /// <summary>
 /// A notification-area icon whose balloon messages Windows 10/11 shows as toast
 /// notifications. Clicking the toast or the icon brings the broker window to the front.
 /// Runs its own message-only window on a background thread.
 /// </summary>
-sealed unsafe partial class Notifier : IDisposable
+[SupportedOSPlatform("windows")]
+sealed unsafe partial class Notifier : IRequestNotifier
 {
     const uint WM_DESTROY = 0x0002;
     const uint WM_CLOSE = 0x0010;
@@ -37,6 +61,8 @@ sealed unsafe partial class Notifier : IDisposable
     nint _icon;
 
     public bool Available => _hwnd != 0;
+
+    public string Description => "Windows notification";
 
     public Notifier()
     {

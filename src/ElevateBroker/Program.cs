@@ -1,5 +1,3 @@
-using System.Security.Principal;
-
 namespace ElevateBroker;
 
 static class Program
@@ -20,6 +18,7 @@ static class Program
                 "run" => await Client.RunAsync(rest),
                 "start" => await Client.StartAsync(rest),
                 "status" => await Client.StatusAsync(rest),
+                "attach" => await Client.AttachAsync(rest),
                 "version" or "--version" => PrintVersion(),
                 "help" or "--help" or "-h" or "/?" => Usage(0),
                 _ => Usage(ExitCodes.Usage, $"unknown command: {args[0]}"),
@@ -43,7 +42,7 @@ static class Program
         var w = code == 0 ? Console.Out : Console.Error;
         if (error is not null)
             w.WriteLine($"elevate-broker: {error}");
-        w.WriteLine($"""
+        w.WriteLine(OperatingSystem.IsWindows() ? $"""
             elevate-broker {Version} - run elevated PowerShell only after a human approves it
 
             Usage:
@@ -62,6 +61,30 @@ static class Program
             Exit codes of 'run': the script's own exit code, or
               {ExitCodes.Denied} denied, {ExitCodes.Expired} not approved in time, {ExitCodes.NotRunning} broker not running,
               {ExitCodes.Internal} broker/protocol error, {ExitCodes.Usage} bad arguments.
+            """ : $"""
+            elevate-broker {Version} - run bash scripts as root only after a human approves them
+
+            Usage:
+              elevate-broker start [--screen [--detached]] [--auto-minutes N] [--notify-after S]
+                  Start the broker as root through sudo (one password prompt) in this terminal,
+                  e.g. over ssh: ssh -t <host> elevate-broker start
+                  --screen runs it in a root-owned screen session instead, which survives a
+                  dropped connection (detach: Ctrl+A D); --detached does not attach to it.
+                  The terminal bell rings again when a request waits S seconds (default 5).
+              elevate-broker attach
+                  Attach to the broker's screen session (sudo screen -r).
+              elevate-broker status
+                  Show whether the broker is running.
+              elevate-broker run --reason <text> (--command <script> | --file <path> | --stdin)
+                                 [--cwd <dir>] [--timeout <seconds>]
+                  Ask the broker to run a bash script as root. Output and exit code are passed
+                  through. The script runs only after it is approved in the broker's terminal.
+              elevate-broker serve [--user <uid>] [--auto-minutes N] [--notify-after S]
+                  The broker itself (must run as root; 'start' launches it).
+
+            Exit codes of 'run': the script's own exit code, or
+              {ExitCodes.Denied} denied, {ExitCodes.Expired} not approved in time, {ExitCodes.NotRunning} broker not running,
+              {ExitCodes.Internal} broker/protocol error, {ExitCodes.Usage} bad arguments.
             """);
         return code;
     }
@@ -74,11 +97,6 @@ static class ExitCodes
     public const int Denied = 77;
     public const int Expired = 78;
     public const int NotRunning = 79;
-}
-
-static class PipeNames
-{
-    public static string For(SecurityIdentifier user) => "elevate-broker-" + user.Value;
 }
 
 sealed class ArgException(string message) : Exception(message);

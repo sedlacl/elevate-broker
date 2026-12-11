@@ -1,5 +1,6 @@
-using System.IO.Pipes;
-using System.Security.AccessControl;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
 using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
@@ -9,7 +10,7 @@ namespace ElevateBroker;
 
 sealed class Server
 {
-    readonly SecurityIdentifier _user;
+    readonly string _user;
     readonly int _autoMinutes;
     readonly int _notifyAfter;
     readonly bool _elevated;
@@ -22,9 +23,11 @@ sealed class Server
     int _nextId;
     int _queued;
     DateTime? _autoUntil;
-    Notifier? _notifier;
+    IRequestNotifier? _notifier;
+    string _address = "";
+    List<PosixSignalRegistration>? _signals;
 
-    Server(SecurityIdentifier user, int autoMinutes, int notifyAfter, bool elevated, bool dev, bool testApproveAll)
+    Server(string user, int autoMinutes, int notifyAfter, bool elevated, bool dev, bool testApproveAll)
     {
         _user = user;
         _autoMinutes = autoMinutes;
@@ -32,7 +35,9 @@ sealed class Server
         _elevated = elevated;
         _dev = dev;
         _testApproveAll = testApproveAll;
-        _audit = new Audit(Path.Combine(AppContext.BaseDirectory, "logs"));
+        _audit = new Audit(OperatingSystem.IsWindows() || !elevated
+            ? Path.Combine(AppContext.BaseDirectory, "logs")
+            : "/var/log/elevate-broker");
     }
 
     public static async Task<int> MainAsync(string[] argv)
@@ -50,25 +55,27 @@ sealed class Server
 #endif
         if (Console.IsInputRedirected && !testApproveAll)
         {
-            Console.Error.WriteLine("elevate-broker: 'serve' needs an interactive console to approve requests.");
+            Console.Error.WriteLine(OperatingSystem.IsWindows()
+                ? "elevate-broker: 'serve' needs an interactive console to approve requests."
+                : "elevate-broker: 'serve' needs a terminal to approve requests (over ssh: ssh -t).");
             return ExitCodes.Internal;
         }
-        bool elevated = Native.IsElevated();
+        bool elevated = Environment.IsPrivilegedProcess;
         if (!elevated && !dev)
         {
-            Console.Error.WriteLine("elevate-broker: 'serve' must run elevated. Use 'elevate-broker start'.");
+            Console.Error.WriteLine(OperatingSystem.IsWindows()
+                ? "elevate-broker: 'serve' must run elevated. Use 'elevate-broker start'."
+                : "elevate-broker: 'serve' must run as root. Use 'elevate-broker start'.");
             return ExitCodes.Internal;
         }
 
-        SecurityIdentifier user;
-        try
+        var user = ParseUser(a.Get("--user"));
+        if (!OperatingSystem.IsWindows() && elevated
+            && UnixNative.UnsafeExecutableReason(Environment.ProcessPath!, uint.Parse(user)) is string unsafeExe)
         {
-            using var me = WindowsIdentity.GetCurrent();
-            user = a.Get("--user") is string sid ? new SecurityIdentifier(sid) : me.User!;
-        }
-        catch (ArgumentException)
-        {
-            throw new ArgException("--user must be a SID such as S-1-5-21-...");
+            Console.Error.WriteLine($"elevate-broker: refusing to run as root: {unsafeExe}.");
+            Console.Error.WriteLine("Install it with install.sh (into /usr/local/bin, owned by root).");
+            return ExitCodes.Internal;
         }
 
         var server = new Server(user, a.GetInt("--auto-minutes", 10, 1, 240), a.GetInt("--notify-after", 5, 0, 3600),
@@ -76,22 +83,61 @@ sealed class Server
         return await server.RunAsync();
     }
 
+    /// <summary>The one user whose requests are accepted: a SID on Windows, a uid on Linux.</summary>
+    static string ParseUser(string? arg)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            try
+            {
+                return arg is null ? Transport.CurrentUser() : new SecurityIdentifier(arg).Value;
+            }
+            catch (ArgumentException)
+            {
+                throw new ArgException("--user must be a SID such as S-1-5-21-...");
+            }
+        }
+        // sudo says who called it (and screen passes it on); 'start' gives --user anyway.
+        var value = arg ?? Environment.GetEnvironmentVariable("SUDO_UID") ?? Transport.CurrentUser();
+        if (!uint.TryParse(value, out var uid))
+            throw new ArgException("--user must be a numeric uid");
+        return uid.ToString();
+    }
+
+    string UserDisplay => OperatingSystem.IsWindows()
+        ? _user
+        : $"uid {_user}" + (UnixNative.LookupUser(uint.Parse(_user)) is { Name: var name } ? $" ({name})" : "");
+
+    /// <summary>The screen session the broker runs in, or null.</summary>
+    static string? ScreenSession => OperatingSystem.IsWindows() ? null : Environment.GetEnvironmentVariable("STY");
+
+    static string ConsoleName => OperatingSystem.IsWindows() ? "window" : "terminal";
+
+    /// <summary>
+    /// A script must not outlive the broker: when ssh drops the connection (SIGHUP), on
+    /// Ctrl+C or kill, the running script's process group is killed before the broker ends.
+    /// </summary>
+    [UnsupportedOSPlatform("windows")]
+    void KillScriptOnExitSignals()
+    {
+        _signals = [];
+        foreach (var signal in new[] { PosixSignal.SIGHUP, PosixSignal.SIGINT, PosixSignal.SIGTERM, PosixSignal.SIGQUIT })
+            _signals.Add(PosixSignalRegistration.Create(signal, _ => UnixRunner.KillRunning()));
+    }
+
     async Task<int> RunAsync()
     {
         Console.OutputEncoding = new UTF8Encoding(false);
         SetTitle("waiting");
 
-        NamedPipeServerStream first;
+        IListener listener;
         try
         {
-            // FirstPipeInstance: if anybody already owns this pipe name, refuse to start
-            // instead of sharing the name with them.
-            first = CreatePipe(firstInstance: true);
+            listener = Transport.Listen(_user, _elevated, text => Line(ConsoleColor.DarkYellow, text));
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        catch (AddressInUseException e)
         {
-            Console.Error.WriteLine($"elevate-broker: pipe {PipeNames.For(_user)} already exists ({e.Message}).");
-            Console.Error.WriteLine("Another broker is running, or some process is squatting on the pipe name.");
+            Console.Error.WriteLine($"elevate-broker: {e.Message}");
             if (!Console.IsInputRedirected)
             {
                 Console.Error.WriteLine("Press any key to close.");
@@ -100,11 +146,20 @@ sealed class Server
             return ExitCodes.Internal;
         }
 
+        using var listenerScope = listener;
+        _address = listener.Address;
+        if (!OperatingSystem.IsWindows())
+            KillScriptOnExitSignals();
+
         if (_notifyAfter > 0 && !_testApproveAll)
-            _notifier = new Notifier();
+            _notifier = OperatingSystem.IsWindows() ? new Notifier() : new BellNotifier();
         PrintBanner();
-        _audit.Write(new AuditEntry { Event = "broker-start", Note = $"user {_user.Value}, elevated {_elevated}, dev {_dev}" });
-        var accept = AcceptLoopAsync(first);
+        _audit.Write(new AuditEntry
+        {
+            Event = "broker-start",
+            Note = $"user {_user}, elevated {_elevated}, dev {_dev}" + (ScreenSession is string sty ? $", screen {sty}" : ""),
+        });
+        var accept = AcceptLoopAsync(listener);
         await UiLoopAsync();
         _quit.Cancel();
         try { await accept; } catch (OperationCanceledException) { }
@@ -113,61 +168,30 @@ sealed class Server
         return 0;
     }
 
-    NamedPipeServerStream CreatePipe(bool firstInstance)
-    {
-        var security = new PipeSecurity();
-        security.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.NetworkSid, null),
-            PipeAccessRights.FullControl, AccessControlType.Deny));
-        // ReadWrite does not include CreateNewInstance, so the (non-elevated) user can talk to
-        // the broker but cannot add pipe instances of their own under this name. The elevated
-        // broker creates further instances through the Administrators entry below; a --dev
-        // broker runs as the user and needs the right explicitly.
-        var userRights = PipeAccessRights.ReadWrite | PipeAccessRights.Synchronize;
-        if (!_elevated)
-            userRights |= PipeAccessRights.CreateNewInstance;
-        security.AddAccessRule(new PipeAccessRule(_user, userRights, AccessControlType.Allow));
-        security.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
-            PipeAccessRights.FullControl, AccessControlType.Allow));
-        security.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
-            PipeAccessRights.FullControl, AccessControlType.Allow));
-
-        var options = PipeOptions.Asynchronous | (firstInstance ? PipeOptions.FirstPipeInstance : PipeOptions.None);
-        return NamedPipeServerStreamAcl.Create(PipeNames.For(_user), PipeDirection.InOut,
-            NamedPipeServerStream.MaxAllowedServerInstances, PipeTransmissionMode.Byte, options, 0, 0, security);
-    }
-
-    async Task AcceptLoopAsync(NamedPipeServerStream pipe)
+    async Task AcceptLoopAsync(IListener listener)
     {
         while (true)
         {
+            Accepted client;
             try
             {
-                await pipe.WaitForConnectionAsync(_quit.Token);
+                client = await listener.AcceptAsync(_quit.Token);
             }
             catch (OperationCanceledException)
             {
-                pipe.Dispose();
                 return;
             }
-            var connected = pipe;
-            _ = Task.Run(() => HandleClientAsync(connected));
-            while (true)
+            catch (Exception e) when (e is IOException or SocketException or UnauthorizedAccessException)
             {
-                try
-                {
-                    pipe = CreatePipe(firstInstance: false);
-                    break;
-                }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-                {
-                    Line(ConsoleColor.Red, $"Cannot create the next pipe instance: {e.Message}. Retrying.");
-                    await Task.Delay(2000, _quit.Token);
-                }
+                Line(ConsoleColor.Red, $"Accepting a connection failed: {e.Message}");
+                try { await Task.Delay(500, _quit.Token); } catch (OperationCanceledException) { return; }
+                continue;
             }
+            _ = Task.Run(() => HandleClientAsync(client.Stream, client.Pid));
         }
     }
 
-    async Task HandleClientAsync(NamedPipeServerStream pipe)
+    async Task HandleClientAsync(Stream pipe, int pid)
     {
         await using var pipeScope = pipe;
         var conn = new Connection(pipe);
@@ -185,7 +209,8 @@ sealed class Server
                     Pid = Environment.ProcessId,
                     Elevated = _elevated,
                     Dev = _dev,
-                    User = _user.Value,
+                    User = _user,
+                    Screen = ScreenSession,
                     AutoApproveUntil = AutoActive ? _autoUntil!.Value.ToString("HH:mm:ss") : null,
                     Queued = Volatile.Read(ref _queued),
                 };
@@ -206,8 +231,8 @@ sealed class Server
             }
             req.ApprovalTimeoutSec = Math.Clamp(req.ApprovalTimeoutSec, 10, 3600);
 
-            uint pid = Native.GetClientProcessId(pipe.SafePipeHandle);
-            var pending = new Pending(Interlocked.Increment(ref _nextId), req, Native.DescribeProcessChain(pid), conn);
+            var chain = OperatingSystem.IsWindows() ? WinNative.DescribeProcessChain((uint)pid) : UnixNative.DescribeProcessChain(pid);
+            var pending = new Pending(Interlocked.Increment(ref _nextId), req, chain, conn);
 
             // The client sends nothing more; a finished read means it went away.
             _ = Task.Run(async () =>
@@ -221,7 +246,7 @@ sealed class Server
                 pending.Gone.Cancel();
             });
 
-            await conn.StatusAsync($"request #{pending.Id} is waiting for approval in the elevate-broker window");
+            await conn.StatusAsync($"request #{pending.Id} is waiting for approval in the elevate-broker {ConsoleName}");
             Interlocked.Increment(ref _queued);
             await _queue.Writer.WriteAsync(pending);
             await pending.Done.Task;
@@ -422,7 +447,7 @@ sealed class Server
     async Task RunApprovedAsync(Pending p)
     {
         SetTitle($"RUNNING #{p.Id}");
-        await p.Conn.StatusAsync($"request #{p.Id} approved, running elevated");
+        await p.Conn.StatusAsync($"request #{p.Id} approved, running {(OperatingSystem.IsWindows() ? "elevated" : "as root")}");
         Line(ConsoleColor.DarkGray, "── output ── (K = kill, X = auto-approve off)");
 
         var stdoutDecoder = new UTF8Encoding(false).GetDecoder();
@@ -514,19 +539,25 @@ sealed class Server
         lock (_consoleLock)
         {
             Write(ConsoleColor.Cyan, $"elevate-broker {Program.Version}");
-            Console.WriteLine($"   pid {Environment.ProcessId}   user {_user.Value}");
+            Console.WriteLine($"   pid {Environment.ProcessId}   user {UserDisplay}");
             if (!_elevated)
                 Line(ConsoleColor.Red, "NOT ELEVATED (--dev): commands run with normal rights.");
             if (_testApproveAll)
                 Line(ConsoleColor.Red, "DEBUG --test-approve-all: every request is approved without asking.");
-            Console.WriteLine($"PowerShell: {Runner.PowerShellPath}");
-            var dropped = Runner.DroppedPathEntries();
-            if (dropped.Count > 0)
-                Line(ConsoleColor.Yellow, $"PATH:       {dropped.Count} machine PATH entries inside the user profile are left out (user-writable).");
+            foreach (var (text, warn) in Runner.Describe())
+            {
+                if (warn)
+                    Line(ConsoleColor.Yellow, text);
+                else
+                    Console.WriteLine(text);
+            }
+            Console.WriteLine($"Listening:  {_address}");
             Console.WriteLine($"Audit log:  {_audit.Path}");
             Console.WriteLine(_notifier is { Available: true }
-                ? $"Notify:     Windows notification when a request waits {_notifyAfter} s"
+                ? $"Notify:     {_notifier.Description} when a request waits {_notifyAfter} s"
                 : "Notify:     off");
+            if (ScreenSession is string sty)
+                Console.WriteLine($"Screen:     {sty}   detach: Ctrl+A D   attach again: elevate-broker attach");
             Console.WriteLine();
         }
     }
@@ -653,15 +684,15 @@ sealed class Server
 
     static void Write(ConsoleColor color, string text)
     {
-        var old = Console.ForegroundColor;
         Console.ForegroundColor = color;
         Console.Write(text);
-        Console.ForegroundColor = old;
+        Console.ResetColor();
     }
 
     void SetTitle(string state)
     {
-        try { Console.Title = $"elevate-broker - {state}{(_dev ? " (DEV)" : "")}"; } catch (IOException) { }
+        try { Console.Title = $"elevate-broker - {state}{(_dev ? " (DEV)" : "")}"; }
+        catch (Exception e) when (e is IOException or PlatformNotSupportedException) { }
     }
 
     sealed class Pending(int id, RunRequest request, string clientChain, Connection conn)
@@ -707,7 +738,15 @@ sealed class Audit
     public Audit(string dir)
     {
         Path = System.IO.Path.Combine(dir, "audit.jsonl");
-        try { Directory.CreateDirectory(dir); } catch (Exception) { }
+        try
+        {
+            // Linux: the log holds every script; keep it to root.
+            if (OperatingSystem.IsWindows())
+                Directory.CreateDirectory(dir);
+            else
+                Directory.CreateDirectory(dir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+        catch (Exception) { }
     }
 
     public void Write(AuditEntry e)

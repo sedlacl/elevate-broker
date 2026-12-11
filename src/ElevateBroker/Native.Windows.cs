@@ -1,12 +1,13 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
-using System.Security.Principal;
+using System.Runtime.Versioning;
 using Microsoft.Win32.SafeHandles;
 
 namespace ElevateBroker;
 
-static partial class Native
+[SupportedOSPlatform("windows")]
+static partial class WinNative
 {
     [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -81,12 +82,6 @@ static partial class Native
 
     private const int JobObjectExtendedLimitInformationClass = 9;
     private const uint JobObjectLimitKillOnJobClose = 0x2000;
-
-    public static bool IsElevated()
-    {
-        using var id = WindowsIdentity.GetCurrent();
-        return new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator);
-    }
 
     public static uint GetClientProcessId(SafePipeHandle pipe) =>
         GetNamedPipeClientProcessId(pipe, out var pid) ? pid : 0;

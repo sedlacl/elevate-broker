@@ -112,6 +112,8 @@ sealed class BrokerStatus
     public string User { get; set; } = "";
     public string? AutoApproveUntil { get; set; }
     public int Queued { get; set; }
+    /// <summary>Linux: the root screen session the broker runs in, or null.</summary>
+    public string? Screen { get; set; }
 }
 
 sealed class AuditEntry

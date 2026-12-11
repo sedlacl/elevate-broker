@@ -1,6 +1,7 @@
 # elevate-broker
 
-Elevated PowerShell for AI coding agents on Windows, with a human approving every script.
+Elevated PowerShell for AI coding agents on Windows — and root bash scripts on Linux — with a
+human approving every script. The Linux version is described in [Linux](#linux).
 
 Tools like `gsudo` or the Windows `sudo` command raise a UAC prompt that says
 *"Windows PowerShell wants to make changes"* — it never shows **what** will run. When an
@@ -140,6 +141,100 @@ What it does **not** protect against:
 - Scripts cannot read interactive input (stdin is the script itself); use non-interactive
   switches (`-Force`, `-Confirm:$false`, `/quiet`).
 
+## Linux
+
+The same broker runs on Linux: the agent sends **bash** scripts, the broker runs them as root
+after you approve them in a terminal — the terminal of an ssh session, or a root-owned `screen`
+session that survives a dropped connection. Typical setup: the agent works on a dev server
+(Claude Code / Cursor over ssh), you keep one ssh window open with the broker in it.
+
+Requirements: x86-64 or arm64 Linux with `sudo` (sudo-rs works too), `/usr/bin/setsid`
+(util-linux), `bash`, and `screen` for the screen mode. To build: the .NET 10 SDK with `clang`
+and `zlib1g-dev` — or just docker: `build.sh` falls back to the .NET SDK container image.
+
+```bash
+./build.sh                 # Native AOT build into ./publish/linux-x64
+sudo ./install.sh          # /usr/local/bin/elevate-broker (root:root 0755), /var/log/elevate-broker
+```
+
+Start the broker — one sudo password prompt — in one of two ways:
+
+```bash
+# In an ssh window of its own; requests show up in that window. -t is needed (a terminal).
+ssh -t devbox elevate-broker start
+
+# Or in a root-owned screen session that keeps running when ssh drops:
+ssh -t devbox elevate-broker start --screen     # detach with Ctrl+A D
+ssh -t devbox elevate-broker attach             # attach again (sudo screen -r)
+```
+
+`start --screen --detached` starts the screen session without attaching to it. Closing the ssh
+window of a broker that is not in screen stops the broker; a script it is running is killed.
+
+Then the agent (any process of your account) sends scripts — same options and exit codes as on
+Windows, `--file` takes a bash script:
+
+```bash
+elevate-broker run --reason "Install nginx for the local proxy" --command "apt-get install -y nginx"
+elevate-broker run --reason "Open port 8080" --file ./open-port.sh --cwd ~/src/app
+elevate-broker status
+```
+
+The waiting request rings the terminal bell (and again after `--notify-after` seconds); a
+terminal emulator turns that into a sound or a flashing tab/taskbar button, screen into
+"Bell in window".
+
+Instruction for the agent:
+
+```markdown
+## Root rights
+Never call sudo, su, pkexec or doas. Run anything that needs root through elevate-broker, one
+logical step per call, with a clear --reason:
+
+    elevate-broker run --reason "<why>" --file <script.sh>
+
+Put multi-step work into one bash script so the user can review it at once. Exit code 79 means
+the broker is not running: ask the user to start it (`ssh -t <host> elevate-broker start`).
+77 means the user denied the request: do not retry it unchanged.
+```
+
+How the Linux version protects the approval:
+
+- **The approval happens in a terminal your account cannot type into.** The broker runs as
+  root (sudo). In the ssh mode its input is the ssh session's terminal; in the screen mode the
+  `screen` process itself runs as root, so its socket lives in root's socket folder and
+  `screen -x` / `screen -X stuff y` from your account find nothing. (A `screen` or `tmux` of
+  your own would let any of your processes type `y` into the broker — `start --screen` never
+  does that.)
+- **The socket is yours only.** `/run/elevate-broker/<uid>.sock`, mode 0600, owned by you, in a
+  folder only root can write to (no squatting). The broker also checks the peer's uid
+  (`SO_PEERCRED`) and refuses everybody else, root included. The process chain of every
+  request is read from `/proc`.
+- **What you see is what runs.** bash reads the whole script from stdin before it runs any of
+  it; stdin is `/dev/null` while the script runs, so a command cannot read the rest of the
+  script as input. Hidden characters are shown as markers, as on Windows.
+- **Nothing user-writable steers the root process.** Native AOT binary in `/usr/local/bin`
+  (the broker refuses to run as root from a copy in your home or from a group/world-writable
+  place); scripts run in `bash --noprofile --norc` with a fixed environment (`PATH` =
+  sudo's secure path, `HOME=/root`, `LANG=C.UTF-8`, plus `SUDO_USER`/`SUDO_UID`/`SUDO_GID`);
+  `sudo` and `screen` are called by absolute path, screen without `.screenrc`.
+- **Disconnect means stop.** Each script runs as the leader of a new process group (setsid).
+  Pressing `K`, the client going away, or the broker ending (Q, Ctrl+C, SIGHUP when ssh drops)
+  kills the whole group; whatever the script leaves running in it is killed when it ends
+  (like the job object on Windows). To start a lasting service, use `systemctl`.
+
+What it does not protect against, on top of the Windows list:
+
+- **sudo without a password.** If your account may run `sudo` without a password
+  (`NOPASSWD`, or a cached sudo timestamp the agent's terminal can use), the agent does not
+  need the broker at all. Require the password for your account.
+- **Your shell's startup files are writable by the agent.** A changed `~/.bashrc` could wrap
+  `sudo` or `elevate-broker` in the terminal where you start the broker. Glance at what you
+  type the password into; `/usr/bin/sudo /usr/local/bin/elevate-broker serve` started from a
+  clean shell is the paranoid way.
+
+Audit log on Linux: `/var/log/elevate-broker/audit.jsonl` (folder readable by root only).
+
 ## Audit log
 
 `%ProgramFiles%\elevate-broker\logs\audit.jsonl` — one JSON object per line: broker start/stop,
@@ -151,8 +246,11 @@ logged.
 ## Development
 
 ```powershell
-dotnet build src\ElevateBroker            # Debug, framework-dependent
+dotnet build src\ElevateBroker            # Debug, framework-dependent (Windows or Linux)
 ```
+
+The platform parts live in `*.Windows.cs` / `*.Unix.cs` and `Transport.cs` (named pipe vs.
+Unix socket); the approval UI in `Server.cs` is shared.
 
 Debug builds accept `serve --dev` (run without elevation) and `--test-approve-all` (approve
 without asking) for automated tests. Both are compiled out of Release builds, which refuse them.
