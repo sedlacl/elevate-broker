@@ -8,7 +8,9 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <AssemblyName>elevate-broker</AssemblyName>
     <RootNamespace>ElevateBroker</RootNamespace>
+    <!-- Release builds get the version from the git tag (see .github/workflows/build.yml). -->
     <Version>0.1.0</Version>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <IsAotCompatible>true</IsAotCompatible>
     <StartupHookSupport>false</StartupHookSupport>

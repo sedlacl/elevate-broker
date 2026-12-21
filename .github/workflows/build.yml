@@ -1,0 +1,173 @@
+# Builds the Windows MSI and the Linux .deb packages (amd64, arm64) and tests each by
+# installing it. Pushes, pull requests and manual runs keep the packages as workflow
+# artifacts; a tag v1.2.3 additionally publishes them as a GitHub release.
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      informational: ${{ steps.v.outputs.informational }}
+      deb: ${{ steps.v.outputs.deb }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: v
+        name: Version from the tag, or from the csproj for other builds
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            tag=${GITHUB_REF#refs/tags/}
+            # MSI product versions are numeric only, so no pre-release suffixes.
+            [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::release tags look like v1.2.3, not $tag"; exit 1; }
+            version=${tag#v}
+            informational=$version
+            deb=$version
+          else
+            version=$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' src/ElevateBroker/ElevateBroker.csproj)
+            informational="$version-dev.$GITHUB_RUN_NUMBER"
+            deb="$version~dev$GITHUB_RUN_NUMBER"   # ~ sorts before the release itself
+          fi
+          {
+            echo "version=$version"
+            echo "informational=$informational"
+            echo "deb=$deb"
+          } >> "$GITHUB_OUTPUT"
+          echo "version $version, shown as $informational, deb $deb"
+
+  windows:
+    needs: version
+    runs-on: windows-2025
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      INFORMATIONAL: ${{ needs.version.outputs.informational }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Build the exe (Native AOT)
+        run: |
+          # The AOT linker step looks for vswhere.exe on PATH.
+          $installer = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer'
+          if (Test-Path (Join-Path $installer 'vswhere.exe')) { $env:PATH = "$installer;$env:PATH" }
+          dotnet publish src/ElevateBroker -c Release -r win-x64 -o publish/win-x64 -nologo "-p:Version=$env:VERSION" "-p:InformationalVersion=$env:INFORMATIONAL"
+          exit $LASTEXITCODE
+
+      - name: Build the MSI
+        run: |
+          dotnet build packaging/windows/elevate-broker.wixproj -c Release -nologo -o dist "-p:Version=$env:VERSION" "-p:PublishDir=$PWD\publish\win-x64\"
+          exit $LASTEXITCODE
+
+      - name: Test the MSI (install, run, uninstall)
+        run: |
+          function Fail($m) { Write-Host "::error::$m"; exit 1 }
+          $msi = (Get-Item dist\*.msi).FullName
+          $p = Start-Process msiexec.exe -ArgumentList '/i', "`"$msi`"", '/qn', '/l*v', 'install.log' -Wait -PassThru
+          if ($p.ExitCode) { Get-Content install.log -Tail 40; Fail "install failed: $($p.ExitCode)" }
+
+          $dir = Join-Path $env:ProgramFiles 'elevate-broker'
+          $exe = Join-Path $dir 'elevate-broker.exe'
+          $lnk = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Elevate Broker.lnk'
+          foreach ($path in $exe, (Join-Path $dir 'logs'), $lnk) { if (-not (Test-Path $path)) { Fail "missing $path" } }
+          $target = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk)
+          if ($target.TargetPath -ne $exe -or $target.Arguments -ne 'start') { Fail "shortcut: $($target.TargetPath) $($target.Arguments)" }
+          # Users must not be able to write where the elevated exe lives.
+          $writeRights = [Security.AccessControl.FileSystemRights]'WriteData, AppendData, WriteAttributes, WriteExtendedAttributes, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
+          $writable = (Get-Acl $dir).Access | Where-Object {
+            $_.IdentityReference -match 'Users|Everyone|Authenticated' -and $_.AccessControlType -eq 'Allow' -and
+            (([int64]$_.FileSystemRights -band ([int64]$writeRights -bor 0x40000000 -bor 0x10000000)) -ne 0) }   # + GENERIC_WRITE, GENERIC_ALL
+          if ($writable) { $writable | Format-Table | Out-String | Write-Host; Fail "$dir is writable by users" }
+
+          $v = & $exe version
+          if ($v -ne "elevate-broker $env:INFORMATIONAL") { Fail "version: $v" }
+          & $exe status
+          if ($LASTEXITCODE -ne 79) { Fail "status: rc $LASTEXITCODE, want 79 (not running)" }
+
+          $p = Start-Process msiexec.exe -ArgumentList '/x', "`"$msi`"", '/qn' -Wait -PassThru
+          if ($p.ExitCode) { Fail "uninstall failed: $($p.ExitCode)" }
+          if (Test-Path $exe) { Fail 'exe left after uninstall' }
+          "OK: $(Split-Path $msi -Leaf)"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-x64
+          path: dist/*.msi
+          if-no-files-found: error
+
+  linux:
+    needs: version
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, rid: linux-x64 }
+          - { runner: ubuntu-24.04-arm, rid: linux-arm64 }
+    runs-on: ${{ matrix.runner }}
+    env:
+      RID: ${{ matrix.rid }}
+      VERSION: ${{ needs.version.outputs.version }}
+      INFORMATIONAL: ${{ needs.version.outputs.informational }}
+      DEB_VERSION: ${{ needs.version.outputs.deb }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+      - name: Native AOT prerequisites
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq clang zlib1g-dev binutils file
+
+      - name: Build the binary (Native AOT)
+        run: dotnet publish src/ElevateBroker -c Release -r "$RID" -o "publish/$RID" -nologo "-p:Version=$VERSION" "-p:InformationalVersion=$INFORMATIONAL"
+
+      - name: Build the .deb
+        run: packaging/linux/build-deb.sh "$DEB_VERSION" "publish/$RID/elevate-broker" dist
+
+      - name: Test the .deb in a clean Ubuntu (install, run, remove)
+        run: |
+          deb=$(ls dist/*.deb)
+          docker run --rm -v "$PWD:/src" -w /src ubuntu:24.04 packaging/linux/test-deb.sh "$deb" "$INFORMATIONAL"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.rid }}
+          path: dist/*.deb
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [version, windows, linux]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "elevate-broker $VERSION" --generate-notes --verify-tag

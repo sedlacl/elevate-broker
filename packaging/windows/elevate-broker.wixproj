@@ -1,0 +1,22 @@
+<Project Sdk="WixToolset.Sdk/5.0.2">
+  <!--
+    MSI for Windows: per machine, x64, into %ProgramFiles%\elevate-broker (writable only by
+    administrators, which matters because the exe runs elevated), with a Start menu shortcut
+    "Elevate Broker" for all users. Same result as install.ps1.
+
+    Build the exe first (build.ps1 or dotnet publish), then:
+      dotnet build packaging\windows\elevate-broker.wixproj -c Release -p:Version=1.2.3 -p:PublishDir=<folder with elevate-broker.exe>\
+
+    WiX v5 on purpose: MS-RL licensed, no EULA to accept (WiX v6+ adds the OSMF terms).
+  -->
+  <PropertyGroup>
+    <OutputName>elevate-broker-$(Version)-win-x64</OutputName>
+    <InstallerPlatform>x64</InstallerPlatform>
+    <Version Condition="'$(Version)' == ''">0.1.0</Version>
+    <PublishDir Condition="'$(PublishDir)' == ''">$(MSBuildThisFileDirectory)..\..\publish\</PublishDir>
+    <DefineConstants>ProductVersion=$(Version);PublishDir=$(PublishDir)</DefineConstants>
+    <!-- ICE43/ICE57 treat the Start menu as a per-user folder. With Scope="perMachine"
+         (ALLUSERS=1) it is the all-users Start menu, so the shortcut is per-machine too. -->
+    <SuppressIces>ICE43;ICE57</SuppressIces>
+  </PropertyGroup>
+</Project>

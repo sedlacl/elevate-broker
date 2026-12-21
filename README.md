@@ -45,17 +45,27 @@ elevate-broker turns that around:
 
 ## Install
 
-Requirements: Windows 10/11 x64, PowerShell 7 (falls back to Windows PowerShell 5.1),
-.NET 10 SDK and the MSVC build tools to build (Native AOT links with `link.exe`).
+Requirements: Windows 10/11 x64, PowerShell 7 (falls back to Windows PowerShell 5.1).
+
+Download `elevate-broker-<version>-win-x64.msi` from the
+[releases](https://github.com/sedlacl/elevate-broker/releases) and run it (one UAC prompt), or:
+
+```powershell
+msiexec /i elevate-broker-1.2.3-win-x64.msi /qn      # from an elevated PowerShell
+```
+
+The installer puts one exe into `%ProgramFiles%\elevate-broker` (writable only by
+administrators — important, because that exe runs elevated) and adds a Start menu
+shortcut *Elevate Broker* for all users. Uninstall it in *Settings → Apps*; the audit log in
+`%ProgramFiles%\elevate-broker\logs` stays. The MSI is not code-signed, so SmartScreen may
+warn about it; `SHA256SUMS` in the release lists its checksum.
+
+From source — needs the .NET 10 SDK and the MSVC build tools (Native AOT links with `link.exe`):
 
 ```powershell
 .\build.ps1                 # Native AOT build into .\publish
-gsudo .\install.ps1         # or run it from an elevated PowerShell
+gsudo .\install.ps1         # or run it from an elevated PowerShell; -Uninstall removes it
 ```
-
-The installer copies one exe to `%ProgramFiles%\elevate-broker` (writable only by
-administrators — important, because that exe runs elevated) and adds a Start menu
-shortcut *Elevate Broker*. `install.ps1 -Uninstall` removes both.
 
 ## Use
 
@@ -148,9 +158,20 @@ after you approve them in a terminal — the terminal of an ssh session, or a ro
 session that survives a dropped connection. Typical setup: the agent works on a dev server
 (Claude Code / Cursor over ssh), you keep one ssh window open with the broker in it.
 
-Requirements: x86-64 or arm64 Linux with `sudo` (sudo-rs works too), `/usr/bin/setsid`
-(util-linux), `bash`, and `screen` for the screen mode. To build: the .NET 10 SDK with `clang`
-and `zlib1g-dev` — or just docker: `build.sh` falls back to the .NET SDK container image.
+Requirements: x86-64 or arm64 Linux with glibc 2.34 or newer (Ubuntu 22.04+, Debian 12+),
+`sudo` (sudo-rs works too), `/usr/bin/setsid` (util-linux), `bash`, and `screen` for the
+screen mode.
+
+On Debian and Ubuntu, install the package from the
+[releases](https://github.com/sedlacl/elevate-broker/releases):
+
+```bash
+sudo apt install ./elevate-broker_1.2.3_amd64.deb     # or _arm64; sudo apt remove elevate-broker
+```
+
+It installs `/usr/bin/elevate-broker` (root:root 0755) and `/var/log/elevate-broker` (root
+only). From source — the .NET 10 SDK with `clang` and `zlib1g-dev`, or just docker:
+`build.sh` falls back to the .NET SDK container image:
 
 ```bash
 ./build.sh                 # Native AOT build into ./publish/linux-x64
@@ -213,7 +234,8 @@ How the Linux version protects the approval:
 - **What you see is what runs.** bash reads the whole script from stdin before it runs any of
   it; stdin is `/dev/null` while the script runs, so a command cannot read the rest of the
   script as input. Hidden characters are shown as markers, as on Windows.
-- **Nothing user-writable steers the root process.** Native AOT binary in `/usr/local/bin`
+- **Nothing user-writable steers the root process.** Native AOT binary in `/usr/bin` (package)
+  or `/usr/local/bin` (install.sh)
   (the broker refuses to run as root from a copy in your home or from a group/world-writable
   place); scripts run in `bash --noprofile --norc` with a fixed environment (`PATH` =
   sudo's secure path, `HOME=/root`, `LANG=C.UTF-8`, plus `SUDO_USER`/`SUDO_UID`/`SUDO_GID`);
@@ -230,7 +252,7 @@ What it does not protect against, on top of the Windows list:
   need the broker at all. Require the password for your account.
 - **Your shell's startup files are writable by the agent.** A changed `~/.bashrc` could wrap
   `sudo` or `elevate-broker` in the terminal where you start the broker. Glance at what you
-  type the password into; `/usr/bin/sudo /usr/local/bin/elevate-broker serve` started from a
+  type the password into; `/usr/bin/sudo /usr/bin/elevate-broker serve` started from a
   clean shell is the paranoid way.
 
 Audit log on Linux: `/var/log/elevate-broker/audit.jsonl` (folder readable by root only).
@@ -254,6 +276,20 @@ Unix socket); the approval UI in `Server.cs` is shared.
 
 Debug builds accept `serve --dev` (run without elevation) and `--test-approve-all` (approve
 without asking) for automated tests. Both are compiled out of Release builds, which refuse them.
+
+### Packages and releases
+
+`.github/workflows/build.yml` builds the MSI (`packaging/windows`, WiX v5) and the `.deb`
+packages for amd64 and arm64 (`packaging/linux/build-deb.sh`) on every push and pull request,
+installs each one on a clean runner or container, checks it and uninstalls it again; the
+packages are kept as workflow artifacts. Pushing a tag `vX.Y.Z` also publishes them, with
+`SHA256SUMS`, as a GitHub release:
+
+```bash
+git tag v1.2.3 && git push origin v1.2.3
+```
+
+The version comes from the tag; other builds show the csproj version with `-dev.<run>`.
 
 ## License
 

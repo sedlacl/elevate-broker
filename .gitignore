@@ -5,3 +5,4 @@ logs/
 *.user
 .vs/
 .nuget/
+dist/

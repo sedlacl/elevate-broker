@@ -235,7 +235,7 @@ static partial class Client
         if (UnixNative.UnsafeExecutableReason(exe, uid) is string why)
         {
             Console.Error.WriteLine($"elevate-broker: will not run this copy as root: {why}.");
-            Console.Error.WriteLine("Install it with install.sh (into /usr/local/bin, owned by root).");
+            Console.Error.WriteLine("Install the .deb package (to /usr/bin) or run install.sh (to /usr/local/bin): both make it owned by root.");
             return ExitCodes.Internal;
         }
         if (!detached && Console.IsInputRedirected)

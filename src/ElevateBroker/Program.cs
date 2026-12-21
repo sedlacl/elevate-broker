@@ -1,8 +1,13 @@
+using System.Reflection;
+
 namespace ElevateBroker;
 
 static class Program
 {
-    public const string Version = "0.1.0";
+    /// <summary>From the build (-p:Version=... in the release workflow), without a "+commit" suffix.</summary>
+    public static readonly string Version =
+        typeof(Program).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion.Split('+')[0]
+        ?? "0.0.0";
 
     static async Task<int> Main(string[] args)
     {

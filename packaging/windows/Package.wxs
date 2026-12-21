@@ -1,0 +1,45 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <!-- UpgradeCode never changes: it ties all versions together so a new MSI replaces the old one. -->
+  <Package Name="elevate-broker"
+           Manufacturer="elevate-broker"
+           Version="$(ProductVersion)"
+           UpgradeCode="9295A763-6B40-4B22-BD3B-644878DA7F78"
+           Scope="perMachine"
+           Compressed="yes">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of elevate-broker is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/sedlacl/elevate-broker" />
+    <Property Id="ARPCOMMENTS" Value="Elevated PowerShell for AI coding agents, with a human approving every script." />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <!-- Program Files ACLs are inherited: users can read, only administrators can write. -->
+      <Directory Id="INSTALLFOLDER" Name="elevate-broker">
+        <Component Id="BrokerExe">
+          <File Id="BrokerExeFile" Source="$(PublishDir)elevate-broker.exe" KeyPath="yes">
+            <!-- On the exe's component (key path = the file), so the per-machine shortcut
+                 needs no registry key path, which ICE38/43/57 would want under HKCU. -->
+            <Shortcut Id="BrokerShortcut"
+                      Directory="ProgramMenuFolder"
+                      Name="Elevate Broker"
+                      Description="Start the elevate-broker approval window"
+                      Arguments="start"
+                      WorkingDirectory="INSTALLFOLDER"
+                      Advertise="no" />
+          </File>
+        </Component>
+        <Directory Id="LogsFolder" Name="logs">
+          <Component Id="LogsFolderComponent" Guid="36437729-D002-4649-A4D9-E50CB41A9DB7">
+            <CreateFolder />
+          </Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="Main">
+      <ComponentRef Id="BrokerExe" />
+      <ComponentRef Id="LogsFolderComponent" />
+    </Feature>
+  </Package>
+</Wix>
