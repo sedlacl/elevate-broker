@@ -191,6 +191,8 @@ ssh -t devbox elevate-broker attach             # attach again (sudo screen -r)
 
 `start --screen --detached` starts the screen session without attaching to it. Closing the ssh
 window of a broker that is not in screen stops the broker; a script it is running is killed.
+`sudo elevate-broker start` works too: the broker is still for the user who ran sudo
+(`SUDO_UID`), not for root.
 
 Then the agent (any process of your account) sends scripts — same options and exit codes as on
 Windows, `--file` takes a bash script:
@@ -229,8 +231,9 @@ How the Linux version protects the approval:
   does that.)
 - **The socket is yours only.** `/run/elevate-broker/<uid>.sock`, mode 0600, owned by you, in a
   folder only root can write to (no squatting). The broker also checks the peer's uid
-  (`SO_PEERCRED`) and refuses everybody else, root included. The process chain of every
-  request is read from `/proc`.
+  (`SO_PEERCRED`) and refuses everybody else. Root (which passes any file mode anyway) may ask
+  for the status, so `sudo elevate-broker status` works, but its requests are refused. The
+  process chain of every request is read from `/proc`.
 - **What you see is what runs.** bash reads the whole script from stdin before it runs any of
   it; stdin is `/dev/null` while the script runs, so a command cannot read the rest of the
   script as input. Hidden characters are shown as markers, as on Windows.

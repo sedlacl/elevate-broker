@@ -6,8 +6,11 @@ using System.Security.Principal;
 
 namespace ElevateBroker;
 
-/// <summary>A client connection the broker accepted, with the process id of the client.</summary>
-readonly record struct Accepted(Stream Stream, int Pid);
+/// <summary>
+/// A client connection the broker accepted, with the process id of the client. MayRequest is
+/// false for a client that may only ask for the status (root on Linux, e.g. "sudo elevate-broker status").
+/// </summary>
+readonly record struct Accepted(Stream Stream, int Pid, bool MayRequest = true);
 
 /// <summary>The broker end: hands out client connections of the one allowed user.</summary>
 interface IListener : IDisposable
@@ -25,7 +28,7 @@ sealed class AddressInUseException(string message) : Exception(message);
 /// </summary>
 static class Transport
 {
-    /// <summary>The user the client runs as: a SID on Windows, a uid on Linux.</summary>
+    /// <summary>The user the client acts for: a SID on Windows, a uid on Linux (the sudo caller under sudo).</summary>
     public static string CurrentUser()
     {
         if (OperatingSystem.IsWindows())
@@ -33,7 +36,7 @@ static class Transport
             using var me = WindowsIdentity.GetCurrent();
             return me.User!.Value;
         }
-        return UnixNative.RealUid().ToString();
+        return UnixNative.CallerUid().ToString();
     }
 
     public static IListener Listen(string user, bool elevated, Action<string> warn) =>
@@ -59,7 +62,7 @@ static class Transport
                 return null;
             }
         }
-        return await UnixSocketListener.ConnectAsync(UnixNative.RealUid(), timeoutMs);
+        return await UnixSocketListener.ConnectAsync(UnixNative.CallerUid(), timeoutMs);
     }
 }
 
@@ -235,14 +238,16 @@ sealed class UnixSocketListener : IListener
                 _warn($"Connection refused: cannot read its credentials ({e.Message}).");
                 continue;
             }
-            // The file mode already keeps others out; this is the second lock.
-            if (cred.uid != _uid)
+            // The file mode already keeps others out; this is the second lock. Root gets past
+            // file modes anyway and may ask for the status ("sudo elevate-broker start/status"),
+            // but its requests are refused: requests come from the user.
+            if (cred.uid != _uid && cred.uid != 0)
             {
                 s.Dispose();
                 _warn($"Connection from uid {cred.uid}, pid {cred.pid} refused: only uid {_uid} may send requests.");
                 continue;
             }
-            return new Accepted(new NetworkStream(s, ownsSocket: true), cred.pid);
+            return new Accepted(new NetworkStream(s, ownsSocket: true), cred.pid, MayRequest: cred.uid == _uid);
         }
     }
 

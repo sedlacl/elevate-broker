@@ -29,6 +29,18 @@ static partial class UnixNative
         throw new InvalidOperationException("no Uid line in /proc/self/status");
     }
 
+    /// <summary>
+    /// The user this command acts for: under sudo (root with SUDO_UID) the user who ran sudo,
+    /// otherwise the real uid. So "sudo elevate-broker start" starts the broker for that user.
+    /// </summary>
+    public static uint CallerUid()
+    {
+        if (Environment.IsPrivilegedProcess
+            && uint.TryParse(Environment.GetEnvironmentVariable("SUDO_UID"), out var sudoUid) && sudoUid != 0)
+            return sudoUid;
+        return RealUid();
+    }
+
     /// <summary>Login name and home directory of a uid from /etc/passwd, or null.</summary>
     public static (string Name, string Home)? LookupUser(uint uid)
     {

@@ -187,11 +187,11 @@ sealed class Server
                 try { await Task.Delay(500, _quit.Token); } catch (OperationCanceledException) { return; }
                 continue;
             }
-            _ = Task.Run(() => HandleClientAsync(client.Stream, client.Pid));
+            _ = Task.Run(() => HandleClientAsync(client.Stream, client.Pid, client.MayRequest));
         }
     }
 
-    async Task HandleClientAsync(Stream pipe, int pid)
+    async Task HandleClientAsync(Stream pipe, int pid, bool mayRequest)
     {
         await using var pipeScope = pipe;
         var conn = new Connection(pipe);
@@ -220,6 +220,12 @@ sealed class Server
             if (f.Type != FrameType.Request)
             {
                 await conn.ErrorAsync(ExitCodes.Internal, $"unexpected frame {f.Type}");
+                return;
+            }
+            if (!mayRequest)
+            {
+                Line(ConsoleColor.DarkYellow, $"Request from root (pid {pid}) refused: requests come from uid {_user}.");
+                await conn.ErrorAsync(ExitCodes.Denied, $"requests are accepted from uid {_user} only; run 'elevate-broker run' without sudo");
                 return;
             }
 

@@ -231,7 +231,7 @@ static partial class Client
         }
 
         var exe = Environment.ProcessPath!;
-        var uid = UnixNative.RealUid();
+        var uid = UnixNative.CallerUid();   // "sudo elevate-broker start" starts it for the sudo caller
         if (UnixNative.UnsafeExecutableReason(exe, uid) is string why)
         {
             Console.Error.WriteLine($"elevate-broker: will not run this copy as root: {why}.");
@@ -247,7 +247,7 @@ static partial class Client
         List<string> serve = [exe, "serve", "--user", uid.ToString(),
             "--auto-minutes", autoMinutes.ToString(), "--notify-after", notifyAfter.ToString()];
         if (!screen)
-            return RunForeground(Sudo, serve);
+            return RunAsRoot(serve);
 
         // screen runs as root, so its socket is in root's socket folder and only root can
         // attach to it or send it keys (screen -X stuff). A screen of the user's own would
@@ -257,7 +257,7 @@ static partial class Client
         if (detached)
             args.AddRange(["-d", "-m"]);
         args.AddRange(serve);
-        int rc = RunForeground(Sudo, args);
+        int rc = RunAsRoot(args);
         if (rc != 0 || !detached)
             return rc;
 
@@ -305,8 +305,13 @@ static partial class Client
             return ExitCodes.Internal;
         }
         // -d -r: take the session over from wherever it is attached now.
-        return RunForeground(Sudo, [Screen, "-U", "-c", "/dev/null", "-d", "-r", session]);
+        return RunAsRoot([Screen, "-U", "-c", "/dev/null", "-d", "-r", session]);
     }
+
+    /// <summary>Through sudo, or directly when this already runs as root (e.g. under sudo).</summary>
+    [UnsupportedOSPlatform("windows")]
+    static int RunAsRoot(List<string> command) =>
+        Environment.IsPrivilegedProcess ? RunForeground(command[0], command.Skip(1)) : RunForeground(Sudo, command);
 
     /// <summary>Runs a program in this terminal and waits for it; Ctrl+C goes to it, not to us.</summary>
     [UnsupportedOSPlatform("windows")]
