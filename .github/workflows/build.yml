@@ -100,6 +100,8 @@ jobs:
           if ($v -ne "elevate-broker $env:INFORMATIONAL") { Fail "version: $v" }
           & $exe status
           if ($LASTEXITCODE -ne 79) { Fail "status: rc $LASTEXITCODE, want 79 (not running)" }
+          # GitHub ends pwsh steps with "exit $LASTEXITCODE"; the expected 79 must not fail the step.
+          $global:LASTEXITCODE = 0
 
           $p = Start-Process msiexec.exe -ArgumentList '/x', "`"$msi`"", '/qn' -Wait -PassThru
           if ($p.ExitCode) { Fail "uninstall failed: $($p.ExitCode)" }
@@ -141,10 +143,10 @@ jobs:
       - name: Build the .deb
         run: packaging/linux/build-deb.sh "$DEB_VERSION" "publish/$RID/elevate-broker" dist
 
-      - name: Test the .deb in a clean Ubuntu (install, run, remove)
+      - name: Test the .deb in a clean Ubuntu 22.04, the oldest supported (install, run, remove)
         run: |
           deb=$(ls dist/*.deb)
-          docker run --rm -v "$PWD:/src" -w /src ubuntu:24.04 packaging/linux/test-deb.sh "$deb" "$INFORMATIONAL"
+          docker run --rm -v "$PWD:/src" -w /src ubuntu:22.04 packaging/linux/test-deb.sh "$deb" "$INFORMATIONAL"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
